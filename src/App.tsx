@@ -4,15 +4,39 @@
  */
 
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { motion, AnimatePresence, useDragControls } from 'motion/react';
+import { motion } from 'motion/react';
 import { 
-  Smartphone, Compass, RotateCcw, AlertCircle, CheckCircle2, 
-  ShieldCheck, Share2, ExternalLink, Radio, StopCircle, 
-  Magnet, Navigation, Activity
+  Compass, RotateCcw, AlertCircle, 
+  ShieldCheck, ExternalLink, Radio, 
+  Magnet, Activity
 } from 'lucide-react';
 import packageJson from '../package.json';
 
 const APP_VERSION = packageJson.version;
+
+// Sensor smoothing & UI refresh tuning
+const SMOOTHING_TAU_MS = 220;     // Low-pass filter time constant (higher = calmer)
+const UI_UPDATE_INTERVAL_MS = 200; // Refresh UI ~5 times per second
+
+// --- Math Helpers ---
+
+const normalizeAngle = (deg: number) => ((deg % 360) + 360) % 360;
+
+const shortestAngleDelta = (from: number, to: number) =>
+  ((((to - from) % 360) + 540) % 360) - 180;
+
+const getEmaAlpha = (dtMs: number) => {
+  const clampedDt = Math.max(1, Math.min(500, dtMs));
+  return 1 - Math.exp(-clampedDt / SMOOTHING_TAU_MS);
+};
+
+const smoothLinear = (prev: number | null, next: number, alpha: number) =>
+  prev === null ? next : prev + (next - prev) * alpha;
+
+const smoothAngle = (prev: number | null, next: number, alpha: number) => {
+  if (prev === null) return normalizeAngle(next);
+  return normalizeAngle(prev + shortestAngleDelta(prev, next) * alpha);
+};
 
 // --- Types ---
 
@@ -49,148 +73,236 @@ export default function App() {
   
   // Gyroscope State
   const [gyroData, setGyroData] = useState<GyroData>({ alpha: 0, beta: 0, gamma: 0 });
-  const [isGyroSupported, setIsGyroSupported] = useState<boolean | null>(null);
   const [permissionStatus, setPermissionStatus] = useState<'default' | 'granted' | 'denied'>('default');
   const [error, setError] = useState<string | null>(null);
 
   // Magnetometer State
   const [magData, setMagData] = useState<MagData>({ x: 0, y: 0, z: 0, isSimulated: false });
-  const [accelData, setAccelData] = useState<AccelData>({ x: 0, y: 0, z: 0 });
   const [calculatedHeading, setCalculatedHeading] = useState<number | null>(null);
+  const [compassRotation, setCompassRotation] = useState<number>(0);
   const [tiltAmount, setTiltAmount] = useState<number | null>(null);
-  const [isMagSupported, setIsMagSupported] = useState<boolean | null>(null);
 
   // Remote Sync State
   const [targetOrigin, setTargetOrigin] = useState<string>('https://example.com');
   const [isBroadcasting, setIsBroadcasting] = useState<boolean>(false);
   const [broadcastError, setBroadcastError] = useState<string | null>(null);
   const targetWindowRef = useRef<Window | null>(null);
+  const isBroadcastingRef = useRef<boolean>(false);
+  const targetOriginRef = useRef<string>(targetOrigin);
 
-  // --- Callbacks & Logic ---
+  // Sensor Refs (updated at native rate, flushed to React state at UI_UPDATE_INTERVAL_MS)
+  const smoothedGyroRef = useRef<GyroData & { lastTs: number; hasData: boolean }>({
+    alpha: null,
+    beta: null,
+    gamma: null,
+    lastTs: 0,
+    hasData: false,
+  });
+  const smoothedAccelRef = useRef<AccelData & { lastTs: number; hasData: boolean }>({
+    x: null,
+    y: null,
+    z: null,
+    lastTs: 0,
+    hasData: false,
+  });
+  const smoothedMagRef = useRef<MagData & { lastTs: number }>({
+    x: null,
+    y: null,
+    z: null,
+    isSimulated: false,
+    lastTs: 0,
+  });
+  const smoothedHeadingRef = useRef<{ value: number | null; lastTs: number }>({
+    value: null,
+    lastTs: 0,
+  });
+  const hasAbsoluteOrientationRef = useRef<boolean>(false);
+  const hasRealMagReadingRef = useRef<boolean>(false);
+  const compassRotationRef = useRef<number>(0);
+  const lastHeadingForRotationRef = useRef<number | null>(null);
+  const magSensorRef = useRef<any>(null);
+  const accSensorRef = useRef<any>(null);
 
-  /**
-   * Calculates the tilt-compensated heading and overall tilt.
-   */
-  const calculateCompassValues = useCallback((mag: MagData, acc: AccelData) => {
-    // 1. Calculate Tilt from Accelerometer (Pitch and Roll)
-    const ax = acc.x ?? 0;
-    const ay = acc.y ?? 0;
-    const az = acc.z ?? 9.81; // Fallback to gravity if missing
+  useEffect(() => {
+    isBroadcastingRef.current = isBroadcasting;
+  }, [isBroadcasting]);
 
-    const pitch = Math.atan2(ay, Math.sqrt(ax * ax + az * az));
-    const roll = Math.atan2(-ax, az);
+  useEffect(() => {
+    targetOriginRef.current = targetOrigin;
+  }, [targetOrigin]);
 
-    const tiltDeg = Math.sqrt(pitch * pitch + roll * roll) * (180 / Math.PI);
-    setTiltAmount(Math.min(90, tiltDeg));
+  // --- Sensor Event Handlers (Smoothed into Refs) ---
 
-    // 2. Heading Calculation
-    // If we have real magnetometer data, we use the formula
-    if (mag.x !== null && mag.y !== null && mag.z !== null && !mag.isSimulated) {
-      const cosP = Math.cos(pitch);
-      const sinP = Math.sin(pitch);
-      const cosR = Math.cos(roll);
-      const sinR = Math.sin(roll);
+  const handleOrientation = useCallback((event: DeviceOrientationEvent) => {
+    // On Android/Samsung, both deviceorientationabsolute and deviceorientation can fire.
+    // Once we receive absolute orientation events, ignore non-absolute ones to avoid flickering.
+    if (event.absolute && event.alpha !== null) {
+      hasAbsoluteOrientationRef.current = true;
+    } else if (hasAbsoluteOrientationRef.current && !event.absolute) {
+      return;
+    }
 
-      const xh = mag.x * cosP + mag.z * sinP;
-      const yh = mag.x * sinR * sinP + mag.y * cosR - mag.z * sinR * cosP;
+    const now = performance.now();
+    const g = smoothedGyroRef.current;
+    const k = g.lastTs ? getEmaAlpha(now - g.lastTs) : 1;
+    g.lastTs = now;
 
-      let heading = Math.atan2(-yh, xh) * (180 / Math.PI);
-      if (heading < 0) heading += 360;
-      setCalculatedHeading(heading);
-    } 
-    // Otherwise fallback to alpha/orientation data (handled in handleOrientation)
+    if (event.alpha !== null) g.alpha = smoothAngle(g.alpha, event.alpha, k);
+    if (event.beta !== null) g.beta = smoothLinear(g.beta, event.beta, k);
+    if (event.gamma !== null) g.gamma = smoothLinear(g.gamma, event.gamma, k);
+    g.hasData = true;
+
+    // Fallback compass heading from device orientation when real Magnetometer API isn't providing data
+    if (!hasRealMagReadingRef.current) {
+      let rawHeading: number | null = null;
+      if ((event as any).webkitCompassHeading !== undefined) {
+        rawHeading = (event as any).webkitCompassHeading;
+      } else if (event.alpha !== null) {
+        rawHeading = normalizeAngle(360 - event.alpha);
+      }
+
+      if (rawHeading !== null) {
+        const h = smoothedHeadingRef.current;
+        const hk = h.lastTs ? getEmaAlpha(now - h.lastTs) : 1;
+        h.lastTs = now;
+        h.value = smoothAngle(h.value, rawHeading, hk);
+      }
+    }
   }, []);
 
-  /**
-   * Handle Orientation for Page 1 & Compass Fallback
-   */
-  const handleOrientation = useCallback((event: DeviceOrientationEvent) => {
-    const data = {
-      alpha: event.alpha,
-      beta: event.beta,
-      gamma: event.gamma,
-    };
-    setGyroData(data);
+  const handleMotion = useCallback((event: DeviceMotionEvent) => {
+    const acc = event.accelerationIncludingGravity;
+    if (!acc) return;
 
-    // Fallback for Compass if Magnetometer API is missing or blocked
-    let heading: number | null = null;
-    
-    // 1. iOS special property
-    if ((event as any).webkitCompassHeading !== undefined) {
-      heading = (event as any).webkitCompassHeading;
-    } 
-    // 2. Absolute orientation (often provided by deviceorientationabsolute)
-    else if (event.absolute && event.alpha !== null) {
-      heading = (360 - event.alpha) % 360;
-    }
-    // 3. Last resort alpha
-    else if (event.alpha !== null) {
-      heading = (360 - event.alpha) % 360;
-    }
+    const now = performance.now();
+    const a = smoothedAccelRef.current;
+    const k = a.lastTs ? getEmaAlpha(now - a.lastTs) : 1;
+    a.lastTs = now;
 
-    if (heading !== null) {
-      setCalculatedHeading(heading);
-      
-      // Update magData ONLY if the real API isn't working
-      setMagData(prev => {
-        if (!prev.isSimulated && isMagSupported) return prev;
-        
-        const hRad = (heading! * Math.PI) / 180;
-        return {
+    if (acc.x !== null) a.x = smoothLinear(a.x, acc.x, k);
+    if (acc.y !== null) a.y = smoothLinear(a.y, acc.y, k);
+    if (acc.z !== null) a.z = smoothLinear(a.z, acc.z, k);
+    a.hasData = true;
+  }, []);
+
+  // --- Effect: Manage Listeners & Throttled UI Flush ---
+  useEffect(() => {
+    if (permissionStatus !== 'granted') return;
+
+    window.addEventListener('deviceorientation', handleOrientation);
+    window.addEventListener('deviceorientationabsolute', handleOrientation);
+    window.addEventListener('devicemotion', handleMotion);
+
+    const flushToUI = () => {
+      const g = smoothedGyroRef.current;
+      const a = smoothedAccelRef.current;
+      const m = smoothedMagRef.current;
+
+      if (g.hasData) {
+        const nextGyro: GyroData = {
+          alpha: g.alpha,
+          beta: g.beta,
+          gamma: g.gamma,
+        };
+        setGyroData(nextGyro);
+
+        // Broadcast smoothed gyro data if Remote Sync is active
+        if (isBroadcastingRef.current && targetWindowRef.current) {
+          try {
+            if (!targetWindowRef.current.closed) {
+              targetWindowRef.current.postMessage(
+                { type: 'GYRO_DATA', payload: nextGyro, timestamp: Date.now() },
+                targetOriginRef.current
+              );
+            } else {
+              setIsBroadcasting(false);
+              targetWindowRef.current = null;
+            }
+          } catch {
+            /* ignore cross-origin postMessage errors */
+          }
+        }
+      }
+
+      // 1. Calculate Pitch, Roll & Tilt from smoothed Accelerometer
+      const ax = a.x ?? 0;
+      const ay = a.y ?? 0;
+      const az = a.z ?? 9.81;
+
+      const pitch = Math.atan2(ay, Math.sqrt(ax * ax + az * az));
+      const roll = Math.atan2(-ax, az);
+
+      if (a.hasData) {
+        const tiltDeg = Math.sqrt(pitch * pitch + roll * roll) * (180 / Math.PI);
+        setTiltAmount(Math.min(90, tiltDeg));
+      }
+
+      // 2. Determine Heading & Magnetic Vector
+      let heading: number | null = smoothedHeadingRef.current.value;
+
+      if (hasRealMagReadingRef.current && m.x !== null && m.y !== null && m.z !== null) {
+        const cosP = Math.cos(pitch);
+        const sinP = Math.sin(pitch);
+        const cosR = Math.cos(roll);
+        const sinR = Math.sin(roll);
+
+        const xh = m.x * cosP + m.z * sinP;
+        const yh = m.x * sinR * sinP + m.y * cosR - m.z * sinR * cosP;
+
+        const rawMagHeading = normalizeAngle(Math.atan2(-yh, xh) * (180 / Math.PI));
+        const now = performance.now();
+        const h = smoothedHeadingRef.current;
+        const hk = h.lastTs ? getEmaAlpha(now - h.lastTs) : 1;
+        h.lastTs = now;
+        h.value = smoothAngle(h.value, rawMagHeading, hk);
+        heading = h.value;
+
+        setMagData({ x: m.x, y: m.y, z: m.z, isSimulated: false });
+      } else if (heading !== null) {
+        // Estimated magnetic vector from orientation heading when raw Magnetometer API is unavailable
+        const hRad = (heading * Math.PI) / 180;
+        setMagData({
           x: Math.cos(hRad) * 40,
           y: Math.sin(hRad) * 40,
           z: -20,
-          isSimulated: true
-        };
-      });
-    }
+          isSimulated: true,
+        });
+      }
 
-    // Broadcast logic
-    if (isBroadcasting && targetWindowRef.current) {
-      try {
-        if (!targetWindowRef.current.closed) {
-          targetWindowRef.current.postMessage({ type: 'GYRO_DATA', payload: data, timestamp: Date.now() }, targetOrigin);
+      if (heading !== null) {
+        setCalculatedHeading(heading);
+
+        // Unwrap rotation angle so crossing North (359° -> 0°) never spins backwards 360°
+        if (lastHeadingForRotationRef.current === null) {
+          compassRotationRef.current = -heading;
         } else {
-          setIsBroadcasting(false);
-          targetWindowRef.current = null;
+          const delta = shortestAngleDelta(lastHeadingForRotationRef.current, heading);
+          compassRotationRef.current -= delta;
         }
-      } catch (err) { /* ignore */ }
-    }
-  }, [isBroadcasting, targetOrigin, isMagSupported]);
+        lastHeadingForRotationRef.current = heading;
+        setCompassRotation(compassRotationRef.current);
+      }
+    };
 
-  /**
-   * Motion handler for generic tilt calculation fallback
-   */
-  const handleMotion = useCallback((event: DeviceMotionEvent) => {
-    if (event.accelerationIncludingGravity) {
-      setAccelData({
-        x: event.accelerationIncludingGravity.x,
-        y: event.accelerationIncludingGravity.y,
-        z: event.accelerationIncludingGravity.z,
-      });
-    }
-  }, []);
-
-  // --- Effect: Manage Event Listeners ---
-  useEffect(() => {
-    setIsGyroSupported(!!window.DeviceOrientationEvent);
-    const hasMagAPI = 'Magnetometer' in window && 'Accelerometer' in window;
-    setIsMagSupported(hasMagAPI);
-
-    if (permissionStatus === 'granted') {
-      window.addEventListener('deviceorientation', handleOrientation);
-      window.addEventListener('deviceorientationabsolute', handleOrientation);
-      window.addEventListener('devicemotion', handleMotion);
-    }
+    const intervalId = window.setInterval(flushToUI, UI_UPDATE_INTERVAL_MS);
 
     return () => {
+      window.clearInterval(intervalId);
       window.removeEventListener('deviceorientation', handleOrientation);
       window.removeEventListener('deviceorientationabsolute', handleOrientation);
       window.removeEventListener('devicemotion', handleMotion);
+      try {
+        magSensorRef.current?.stop();
+        accSensorRef.current?.stop();
+      } catch {
+        /* ignore */
+      }
     };
   }, [permissionStatus, handleOrientation, handleMotion]);
 
   const requestPermission = async () => {
+    setError(null);
+
     // 1. DeviceOrientation & Motion (iOS requirement)
     if (typeof (DeviceOrientationEvent as any).requestPermission === 'function') {
       try {
@@ -203,42 +315,64 @@ export default function App() {
         } else {
           setPermissionStatus('denied');
         }
-      } catch (err) {
+      } catch {
         setError("Sensor access failed.");
       }
     } else {
-      // Android / Older browsers
+      // Android / Desktop browsers
       setPermissionStatus('granted');
     }
 
-    // 2. Try Magnetometer API (Mostly Android/Chrome with flags)
+    // 2. Try Generic Sensor Magnetometer & Accelerometer API (Android/Chrome when enabled)
     if ('Magnetometer' in window) {
       try {
-        const mag = new window.Magnetometer({ frequency: 30 });
-        const acc = new window.Accelerometer({ frequency: 30 });
+        magSensorRef.current?.stop();
+        accSensorRef.current?.stop();
+
+        const mag = new window.Magnetometer({ frequency: 10 });
+        magSensorRef.current = mag;
 
         mag.addEventListener('reading', () => {
-          setMagData({ x: mag.x, y: mag.y, z: mag.z, isSimulated: false });
-          setIsMagSupported(true);
+          const now = performance.now();
+          const m = smoothedMagRef.current;
+          const k = m.lastTs ? getEmaAlpha(now - m.lastTs) : 1;
+          m.lastTs = now;
+          m.x = smoothLinear(m.x, mag.x, k);
+          m.y = smoothLinear(m.y, mag.y, k);
+          m.z = smoothLinear(m.z, mag.z, k);
+          m.isSimulated = false;
+          hasRealMagReadingRef.current = true;
         });
 
-        acc.addEventListener('reading', () => {
-          setAccelData({ x: acc.x, y: acc.y, z: acc.z });
+        mag.addEventListener('error', () => {
+          hasRealMagReadingRef.current = false;
         });
 
         mag.start();
-        acc.start();
-      } catch (e) {
+
+        if ('Accelerometer' in window) {
+          const acc = new window.Accelerometer({ frequency: 10 });
+          accSensorRef.current = acc;
+
+          acc.addEventListener('reading', () => {
+            const now = performance.now();
+            const a = smoothedAccelRef.current;
+            const k = a.lastTs ? getEmaAlpha(now - a.lastTs) : 1;
+            a.lastTs = now;
+            a.x = smoothLinear(a.x, acc.x, k);
+            a.y = smoothLinear(a.y, acc.y, k);
+            a.z = smoothLinear(a.z, acc.z, k);
+            a.hasData = true;
+          });
+
+          acc.start();
+        }
+      } catch {
+        hasRealMagReadingRef.current = false;
         console.warn("Magnetometer API access denied.");
       }
     }
   };
-
-  useEffect(() => {
-    if (permissionStatus === 'granted') {
-      calculateCompassValues(magData, accelData);
-    }
-  }, [magData, accelData, permissionStatus, calculateCompassValues]);
 
   // --- Navigation Helpers ---
 
@@ -263,7 +397,7 @@ export default function App() {
     setBroadcastError(null);
     try {
       new URL(targetOrigin);
-    } catch (e) {
+    } catch {
       setBroadcastError("Invalid URL.");
       return;
     }
@@ -276,7 +410,7 @@ export default function App() {
     setIsBroadcasting(true);
   };
 
-  const formatValue = (val: number | null) => (val !== null ? val.toFixed(2) : 'N/A');
+  const formatValue = (val: number | null) => (val !== null ? val.toFixed(1) : 'N/A');
 
   // --- Render Helpers ---
 
@@ -297,6 +431,7 @@ export default function App() {
           <div className="flex flex-col items-center py-4">
              <ShieldCheck size={48} strokeWidth={1.5} className="text-indigo-600 mb-4" />
              <p className="text-center text-slate-600 text-sm mb-6">Permission required to read motion sensors.</p>
+             {error && <p className="text-xs text-red-500 mb-4">{error}</p>}
              <button onClick={requestPermission} className="w-full py-4 bg-indigo-600 text-white font-semibold rounded-2xl">Enable Sensors</button>
           </div>
         ) : (
@@ -326,7 +461,12 @@ export default function App() {
           <div className="relative w-32 h-32 flex items-center justify-center">
             <div className="absolute inset-0 border-2 border-slate-100 rounded-full"></div>
             <motion.div
-              animate={{ x: (gyroData.gamma || 0) * 1.2, y: (gyroData.beta || 0) * 1.2, rotateZ: gyroData.alpha || 0 }}
+              animate={{
+                x: Math.max(-44, Math.min(44, (gyroData.gamma || 0) * 1.1)),
+                y: Math.max(-44, Math.min(44, (gyroData.beta || 0) * 1.1)),
+                rotateZ: gyroData.alpha || 0
+              }}
+              transition={{ type: 'spring', stiffness: 120, damping: 20 }}
               className="w-12 h-12 bg-gradient-to-br from-indigo-500 to-indigo-700 rounded-xl shadow-xl flex items-center justify-center"
             />
           </div>
@@ -341,8 +481,9 @@ export default function App() {
         </div>
         <div className="space-y-3">
           <input type="text" value={targetOrigin} onChange={(e) => setTargetOrigin(e.target.value)} disabled={isBroadcasting} className="w-full bg-slate-50 border border-slate-100 rounded-xl px-4 py-3 text-xs font-mono" />
+          {broadcastError && <p className="text-xs text-red-500">{broadcastError}</p>}
           {!isBroadcasting ? (
-            <button onClick={startBroadcast} disabled={permissionStatus !== 'granted'} className="w-full py-3 bg-slate-900 text-white text-xs font-semibold rounded-xl flex items-center justify-center gap-2">
+            <button onClick={startBroadcast} disabled={permissionStatus !== 'granted'} className="w-full py-3 bg-slate-900 text-white text-xs font-semibold rounded-xl flex items-center justify-center gap-2 disabled:opacity-40">
               <ExternalLink size={14} /> Open & Start Sync
             </button>
           ) : (
@@ -393,24 +534,49 @@ export default function App() {
         <h2 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest w-full mb-6">Tilt-Compensated Heading</h2>
         
         <div className="relative w-48 h-48 flex items-center justify-center bg-slate-50 rounded-full border border-slate-100 mb-8 overflow-hidden shadow-inner">
-          <div className="absolute top-2 w-1 h-3 bg-rose-500 rounded-full z-10"></div>
-          {/* Compass Rose */}
+          {/* Fixed top heading marker (phone direction) */}
+          <div className="absolute top-1.5 w-1 h-3.5 bg-slate-800 rounded-full z-10"></div>
+
+          {/* Rotating Compass Rose & North-South Needle */}
           <motion.div 
-            animate={{ rotate: -(calculatedHeading || 0) }}
-            transition={{ type: 'spring', stiffness: 50, damping: 20 }}
+            animate={{ rotate: compassRotation }}
+            transition={{ type: 'spring', stiffness: 80, damping: 20 }}
             className="w-40 h-40 relative"
           >
-            {[0, 90, 180, 270].map((deg) => (
+            {[
+              { deg: 0, label: 'N', isNorth: true },
+              { deg: 90, label: 'E', isNorth: false },
+              { deg: 180, label: 'S', isNorth: false },
+              { deg: 270, label: 'W', isNorth: false }
+            ].map(({ deg, label, isNorth }) => (
               <div 
                 key={deg} 
-                className="absolute w-full h-full text-xs font-bold text-slate-300 flex justify-center py-2"
+                className={`absolute w-full h-full text-xs font-bold flex justify-center py-1.5 ${
+                  isNorth ? 'text-rose-500 font-extrabold' : 'text-slate-400'
+                }`}
                 style={{ transform: `rotate(${deg}deg)` }}
               >
-                {deg === 0 ? 'N' : deg === 90 ? 'E' : deg === 180 ? 'S' : 'W'}
+                {label}
               </div>
             ))}
+
+            {/* Proper North-South Compass Needle aligned strictly to N (0°) / S (180°) */}
             <div className="absolute inset-0 flex items-center justify-center">
-               <Navigation size={48} className="text-slate-800" strokeWidth={1} />
+              <svg
+                width="64"
+                height="64"
+                viewBox="0 0 64 64"
+                fill="none"
+                aria-label="Compass Needle pointing North"
+              >
+                {/* North half (Red, pointing straight up to N) */}
+                <polygon points="32,6 25,32 39,32" className="fill-rose-500" />
+                {/* South half (Muted slate, pointing straight down to S) */}
+                <polygon points="32,58 25,32 39,32" className="fill-slate-300" />
+                {/* Center pivot */}
+                <circle cx="32" cy="32" r="4" className="fill-slate-800" />
+                <circle cx="32" cy="32" r="1.5" className="fill-white" />
+              </svg>
             </div>
           </motion.div>
         </div>
