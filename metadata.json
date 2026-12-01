@@ -1,5 +1,5 @@
 {
   "name": "Gyroscope Explorer",
-  "description": "A real-time gyroscope sensor data visualizer for mobile devices.",
+  "description": "A real-time gyroscope sensor data visualizer for mobile devices. GITHUB:YES, VERCEL:YES",
   "requestFramePermissions": []
 }

@@ -10,6 +10,9 @@ import {
   ShieldCheck, Share2, ExternalLink, Radio, StopCircle, 
   Magnet, Navigation, Activity
 } from 'lucide-react';
+import packageJson from '../package.json';
+
+const APP_VERSION = packageJson.version;
 
 // --- Types ---
 
@@ -448,6 +451,16 @@ export default function App() {
         >
           <div className={`w-2.5 h-2.5 rounded-full transition-all duration-300 ${activeTab === 'magnetic' ? 'bg-rose-600 ring-4 ring-rose-100 scale-125' : 'bg-slate-300'}`} />
         </button>
+      </div>
+
+      {/* App Version */}
+      <div
+        className="absolute top-4 right-5 z-50 pointer-events-none select-none"
+        aria-label={`Version ${APP_VERSION}`}
+      >
+        <span className="text-[11px] font-mono font-semibold text-slate-400 tracking-wide">
+          v{APP_VERSION}
+        </span>
       </div>
 
       <motion.div
