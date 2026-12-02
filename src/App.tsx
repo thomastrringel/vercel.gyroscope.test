@@ -14,11 +14,13 @@ import packageJson from '../package.json';
 
 const APP_VERSION = packageJson.version;
 
-// Sensor smoothing & UI refresh tuning
+// Sensor smoothing & UI refresh tuning (Samsung Galaxy A56 IMU / Android 15)
 const SMOOTHING_TAU_MS = 220;     // Low-pass filter time constant (higher = calmer)
 const UI_UPDATE_INTERVAL_MS = 200; // Refresh UI ~5 times per second
+const DEG2RAD = Math.PI / 180;
+const RAD2DEG = 180 / Math.PI;
 
-// --- Math Helpers ---
+// --- Math & 3D Orientation Helpers ---
 
 const normalizeAngle = (deg: number) => ((deg % 360) + 360) % 360;
 
@@ -37,6 +39,117 @@ const smoothAngle = (prev: number | null, next: number, alpha: number) => {
   if (prev === null) return normalizeAngle(next);
   return normalizeAngle(prev + shortestAngleDelta(prev, next) * alpha);
 };
+
+const getScreenOrientationAngle = () => {
+  if (typeof window === 'undefined') return 0;
+  return window.screen?.orientation?.angle ?? 0;
+};
+
+/**
+ * Exact 3D tilt-compensated compass heading from W3C Z-X'-Y'' Euler angles
+ * (deviceorientationabsolute backed by Android TYPE_ROTATION_VECTOR on Samsung Galaxy A56).
+ * Avoids the tilt/gimbal-lock errors of naive `360 - alpha` when holding the phone upright or rolled.
+ */
+function computeFromOrientationEuler(
+  alphaDeg: number,
+  betaDeg: number,
+  gammaDeg: number,
+  screenAngleDeg: number
+): { heading: number; tiltDeg: number; estMag: { x: number; y: number; z: number } } {
+  const a = alphaDeg * DEG2RAD;
+  const b = betaDeg * DEG2RAD;
+  const g = gammaDeg * DEG2RAD;
+
+  const cA = Math.cos(a);
+  const sA = Math.sin(a);
+  const cB = Math.cos(b);
+  const sB = Math.sin(b);
+  const cG = Math.cos(g);
+  const sG = Math.sin(g);
+
+  // Rotation matrix R = Rz(alpha) * Rx(beta) * Ry(gamma) (Device -> Earth ENU)
+  const r11 = cA * cG - sA * sB * sG;
+  const r21 = sA * cG + cA * sB * sG;
+  const r31 = -cB * sG;
+
+  const r22 = cA * cB;
+  const r32 = sB;
+
+  const r13 = cA * sG + sA * sB * cG;
+  const r23 = sA * sG - cA * sB * cG;
+  const r33 = cB * cG;
+
+  // True geometric tilt angle between screen normal (+z_dev) and vertical (+Z_earth)
+  const tiltDeg = Math.acos(Math.max(-1, Math.min(1, r33))) * RAD2DEG;
+
+  // Horizontal forward azimuth:
+  // Primary: perpendicular to device right edge (+x_dev) -> accurate from flat (0°) through vertical (90°+) and moderate roll.
+  // Fallback (when rolled ~90° onto side edge): horizontal projection of back of phone (-z_dev).
+  const horizXLen = Math.hypot(r11, r21);
+  const rawHeadingRad =
+    horizXLen >= 0.25 ? Math.atan2(-r21, r11) : Math.atan2(-r13, -r23);
+
+  const heading = normalizeAngle(rawHeadingRad * RAD2DEG + screenAngleDeg);
+
+  // Estimated 3D magnetic vector in device coordinates: B_dev = R^T * B_earth (Central Europe ~49 µT, 66° dip)
+  const bN = 20;
+  const bU = -45;
+  const estMag = {
+    x: r21 * bN + r31 * bU,
+    y: r22 * bN + r32 * bU,
+    z: r23 * bN + r33 * bU,
+  };
+
+  return { heading, tiltDeg, estMag };
+}
+
+/**
+ * Exact Android SensorManager.getRotationMatrix-equivalent tilt-compensated heading
+ * directly from 3D Magnetometer (µT) and W3C/Android Gravity vector (m/s², +Z up when flat).
+ */
+function computeHeadingFromMagAndGravity(
+  mx: number,
+  my: number,
+  mz: number,
+  ax: number,
+  ay: number,
+  az: number,
+  screenAngleDeg: number
+): { heading: number; tiltDeg: number } | null {
+  const normA = Math.hypot(ax, ay, az);
+  if (normA < 1) return null;
+
+  const ux = ax / normA;
+  const uy = ay / normA;
+  const uz = az / normA;
+
+  // East vector: H = M x U
+  const hx = my * uz - mz * uy;
+  const hy = mz * ux - mx * uz;
+  const hz = mx * uy - my * ux;
+  const normH = Math.hypot(hx, hy, hz);
+  if (normH < 0.1) return null;
+
+  const ex = hx / normH;
+  const ey = hy / normH;
+  const ez = hz / normH;
+
+  // Strictly horizontal North vector: N = U x E
+  const nx = uy * ez - uz * ey;
+  const ny = uz * ex - ux * ez;
+  const nz = ux * ey - uy * ex;
+
+  const tiltDeg = Math.acos(Math.max(-1, Math.min(1, uz))) * RAD2DEG;
+
+  const horizXLen = Math.hypot(ex, nx);
+  const rawHeadingRad =
+    horizXLen >= 0.25 ? Math.atan2(-nx, ex) : Math.atan2(-ez, -nz);
+
+  return {
+    heading: normalizeAngle(rawHeadingRad * RAD2DEG + screenAngleDeg),
+    tiltDeg,
+  };
+}
 
 // --- Types ---
 
@@ -73,6 +186,7 @@ export default function App() {
   
   // Gyroscope State
   const [gyroData, setGyroData] = useState<GyroData>({ alpha: 0, beta: 0, gamma: 0 });
+  const [gyroRotation, setGyroRotation] = useState<number>(0);
   const [permissionStatus, setPermissionStatus] = useState<'default' | 'granted' | 'denied'>('default');
   const [error, setError] = useState<string | null>(null);
 
@@ -112,7 +226,17 @@ export default function App() {
     isSimulated: false,
     lastTs: 0,
   });
+  const smoothedEstMagRef = useRef<{ x: number | null; y: number | null; z: number | null; lastTs: number }>({
+    x: null,
+    y: null,
+    z: null,
+    lastTs: 0,
+  });
   const smoothedHeadingRef = useRef<{ value: number | null; lastTs: number }>({
+    value: null,
+    lastTs: 0,
+  });
+  const smoothedEulerTiltRef = useRef<{ value: number | null; lastTs: number }>({
     value: null,
     lastTs: 0,
   });
@@ -120,6 +244,8 @@ export default function App() {
   const hasRealMagReadingRef = useRef<boolean>(false);
   const compassRotationRef = useRef<number>(0);
   const lastHeadingForRotationRef = useRef<number | null>(null);
+  const gyroRotationRef = useRef<number>(0);
+  const lastAlphaForRotationRef = useRef<number | null>(null);
   const magSensorRef = useRef<any>(null);
   const accSensorRef = useRef<any>(null);
 
@@ -134,8 +260,8 @@ export default function App() {
   // --- Sensor Event Handlers (Smoothed into Refs) ---
 
   const handleOrientation = useCallback((event: DeviceOrientationEvent) => {
-    // On Android/Samsung, both deviceorientationabsolute and deviceorientation can fire.
-    // Once we receive absolute orientation events, ignore non-absolute ones to avoid flickering.
+    // On Samsung Galaxy A56 (Android Chrome / Samsung Internet), both deviceorientationabsolute
+    // and deviceorientation fire. Prioritize absolute orientation so relative/absolute streams never collide.
     if (event.absolute && event.alpha !== null) {
       hasAbsoluteOrientationRef.current = true;
     } else if (hasAbsoluteOrientationRef.current && !event.absolute) {
@@ -152,13 +278,33 @@ export default function App() {
     if (event.gamma !== null) g.gamma = smoothLinear(g.gamma, event.gamma, k);
     g.hasData = true;
 
-    // Fallback compass heading from device orientation when real Magnetometer API isn't providing data
+    // Compute exact 3D tilt-compensated heading from atomic raw (alpha, beta, gamma) BEFORE smoothing
+    // so Euler-angle jumps near 90° pitch never distort the compass heading.
     if (!hasRealMagReadingRef.current) {
+      const screenAngle = getScreenOrientationAngle();
       let rawHeading: number | null = null;
-      if ((event as any).webkitCompassHeading !== undefined) {
-        rawHeading = (event as any).webkitCompassHeading;
+      let rawTilt: number | null = null;
+
+      if (event.alpha !== null && event.beta !== null && event.gamma !== null) {
+        const computed = computeFromOrientationEuler(
+          event.alpha,
+          event.beta,
+          event.gamma,
+          screenAngle
+        );
+        rawHeading = computed.heading;
+        rawTilt = computed.tiltDeg;
+
+        const em = smoothedEstMagRef.current;
+        const ek = em.lastTs ? getEmaAlpha(now - em.lastTs) : 1;
+        em.lastTs = now;
+        em.x = smoothLinear(em.x, computed.estMag.x, ek);
+        em.y = smoothLinear(em.y, computed.estMag.y, ek);
+        em.z = smoothLinear(em.z, computed.estMag.z, ek);
+      } else if ((event as any).webkitCompassHeading !== undefined) {
+        rawHeading = normalizeAngle((event as any).webkitCompassHeading + screenAngle);
       } else if (event.alpha !== null) {
-        rawHeading = normalizeAngle(360 - event.alpha);
+        rawHeading = normalizeAngle(360 - event.alpha + screenAngle);
       }
 
       if (rawHeading !== null) {
@@ -166,6 +312,13 @@ export default function App() {
         const hk = h.lastTs ? getEmaAlpha(now - h.lastTs) : 1;
         h.lastTs = now;
         h.value = smoothAngle(h.value, rawHeading, hk);
+      }
+
+      if (rawTilt !== null) {
+        const t = smoothedEulerTiltRef.current;
+        const tk = t.lastTs ? getEmaAlpha(now - t.lastTs) : 1;
+        t.lastTs = now;
+        t.value = smoothLinear(t.value, rawTilt, tk);
       }
     }
   }, []);
@@ -197,6 +350,8 @@ export default function App() {
       const g = smoothedGyroRef.current;
       const a = smoothedAccelRef.current;
       const m = smoothedMagRef.current;
+      const em = smoothedEstMagRef.current;
+      const screenAngle = getScreenOrientationAngle();
 
       if (g.hasData) {
         const nextGyro: GyroData = {
@@ -205,6 +360,16 @@ export default function App() {
           gamma: g.gamma,
         };
         setGyroData(nextGyro);
+
+        if (g.alpha !== null) {
+          if (lastAlphaForRotationRef.current === null) {
+            gyroRotationRef.current = g.alpha;
+          } else {
+            gyroRotationRef.current += shortestAngleDelta(lastAlphaForRotationRef.current, g.alpha);
+          }
+          lastAlphaForRotationRef.current = g.alpha;
+          setGyroRotation(gyroRotationRef.current);
+        }
 
         // Broadcast smoothed gyro data if Remote Sync is active
         if (isBroadcastingRef.current && targetWindowRef.current) {
@@ -224,49 +389,53 @@ export default function App() {
         }
       }
 
-      // 1. Calculate Pitch, Roll & Tilt from smoothed Accelerometer
-      const ax = a.x ?? 0;
-      const ay = a.y ?? 0;
-      const az = a.z ?? 9.81;
+      // 1. Compute Tilt & Heading
+      let heading: number | null = smoothedHeadingRef.current.value;
+      let tiltDeg: number | null = smoothedEulerTiltRef.current.value;
 
-      const pitch = Math.atan2(ay, Math.sqrt(ax * ax + az * az));
-      const roll = Math.atan2(-ax, az);
-
-      if (a.hasData) {
-        const tiltDeg = Math.sqrt(pitch * pitch + roll * roll) * (180 / Math.PI);
-        setTiltAmount(Math.min(90, tiltDeg));
+      if (a.hasData && a.x !== null && a.y !== null && a.z !== null) {
+        const normA = Math.hypot(a.x, a.y, a.z);
+        if (normA >= 1) {
+          tiltDeg = Math.acos(Math.max(-1, Math.min(1, a.z / normA))) * RAD2DEG;
+        }
       }
 
-      // 2. Determine Heading & Magnetic Vector
-      let heading: number | null = smoothedHeadingRef.current.value;
+      if (
+        hasRealMagReadingRef.current &&
+        m.x !== null &&
+        m.y !== null &&
+        m.z !== null
+      ) {
+        const ax = a.x ?? 0;
+        const ay = a.y ?? 0;
+        const az = a.z ?? 9.81;
+        const magResult = computeHeadingFromMagAndGravity(
+          m.x,
+          m.y,
+          m.z,
+          ax,
+          ay,
+          az,
+          screenAngle
+        );
 
-      if (hasRealMagReadingRef.current && m.x !== null && m.y !== null && m.z !== null) {
-        const cosP = Math.cos(pitch);
-        const sinP = Math.sin(pitch);
-        const cosR = Math.cos(roll);
-        const sinR = Math.sin(roll);
-
-        const xh = m.x * cosP + m.z * sinP;
-        const yh = m.x * sinR * sinP + m.y * cosR - m.z * sinR * cosP;
-
-        const rawMagHeading = normalizeAngle(Math.atan2(-yh, xh) * (180 / Math.PI));
-        const now = performance.now();
-        const h = smoothedHeadingRef.current;
-        const hk = h.lastTs ? getEmaAlpha(now - h.lastTs) : 1;
-        h.lastTs = now;
-        h.value = smoothAngle(h.value, rawMagHeading, hk);
-        heading = h.value;
+        if (magResult) {
+          const now = performance.now();
+          const h = smoothedHeadingRef.current;
+          const hk = h.lastTs ? getEmaAlpha(now - h.lastTs) : 1;
+          h.lastTs = now;
+          h.value = smoothAngle(h.value, magResult.heading, hk);
+          heading = h.value;
+          tiltDeg = magResult.tiltDeg;
+        }
 
         setMagData({ x: m.x, y: m.y, z: m.z, isSimulated: false });
-      } else if (heading !== null) {
-        // Estimated magnetic vector from orientation heading when raw Magnetometer API is unavailable
-        const hRad = (heading * Math.PI) / 180;
-        setMagData({
-          x: Math.cos(hRad) * 40,
-          y: Math.sin(hRad) * 40,
-          z: -20,
-          isSimulated: true,
-        });
+      } else if (em.x !== null && em.y !== null && em.z !== null) {
+        setMagData({ x: em.x, y: em.y, z: em.z, isSimulated: true });
+      }
+
+      if (tiltDeg !== null) {
+        setTiltAmount(Math.min(180, Math.max(0, tiltDeg)));
       }
 
       if (heading !== null) {
@@ -319,7 +488,7 @@ export default function App() {
         setError("Sensor access failed.");
       }
     } else {
-      // Android / Desktop browsers
+      // Android (Samsung Galaxy A56) / Desktop browsers
       setPermissionStatus('granted');
     }
 
@@ -464,7 +633,7 @@ export default function App() {
               animate={{
                 x: Math.max(-44, Math.min(44, (gyroData.gamma || 0) * 1.1)),
                 y: Math.max(-44, Math.min(44, (gyroData.beta || 0) * 1.1)),
-                rotateZ: gyroData.alpha || 0
+                rotateZ: gyroRotation
               }}
               transition={{ type: 'spring', stiffness: 120, damping: 20 }}
               className="w-12 h-12 bg-gradient-to-br from-indigo-500 to-indigo-700 rounded-xl shadow-xl flex items-center justify-center"
@@ -508,7 +677,7 @@ export default function App() {
       {/* Raw Data Card */}
       <section className="bg-white p-6 rounded-3xl shadow-sm border border-slate-100">
         <h2 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-4">
-          {magData.isSimulated ? 'Estimated Magnetic Vector' : 'Raw Magnetic Field (μT)'}
+          {magData.isSimulated ? 'Estimated Magnetic Vector (μT)' : 'Raw Magnetic Field (μT)'}
         </h2>
         <div className="grid grid-cols-3 gap-4">
           {[
@@ -524,7 +693,7 @@ export default function App() {
         </div>
         {magData.isSimulated && (
            <p className="mt-4 text-[8px] text-amber-600 bg-amber-50 p-2 rounded-lg flex items-center gap-1 leading-tight">
-             <AlertCircle size={10} /> Rohe Magnetometer-Daten werden von diesem Browser blockiert. Die Werte werden aus der Geräteorientierung geschätzt.
+             <AlertCircle size={10} /> Rohe Magnetometer-Daten werden von diesem Browser blockiert. Der 3D-Vektor wird aus der absoluten Geräteorientierung berechnet.
            </p>
         )}
       </section>
@@ -594,13 +763,20 @@ export default function App() {
       </section>
       
       <p className="text-[10px] text-slate-400 text-center px-4 leading-relaxed italic">
-        The heading is corrected for device pitch and roll using accelerometer gravity readings.
+        3D tilt-compensated compass using full rotation-matrix projection (flat to vertical).
       </p>
     </div>
   );
 
   return (
     <div className="fixed inset-0 bg-slate-50 text-slate-900 font-sans overflow-hidden select-none">
+      {/* Device Optimization Note */}
+      <div className="absolute top-4 left-5 z-50 pointer-events-none select-none">
+        <span className="text-[10px] font-medium text-slate-400 tracking-wide">
+          optimized for Samsung A56
+        </span>
+      </div>
+
       {/* Navigation Dots - Now clickable as a fallback */}
       <div className="absolute top-0 left-0 w-full z-50 px-6 py-10 flex justify-center gap-5">
         <button 
